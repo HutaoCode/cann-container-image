@@ -79,9 +79,9 @@ RUN ARCH=$(case "${TARGETPLATFORM}" in \
     CANN_TOOLKIT_URL=https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.3.T3/Ascend-cann-toolkit_9.3.0-beta.2_linux-${ARCH}.run && \
     CANN_OPS_URL=https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.3.T3/Ascend-cann-A3-ops_9.3.0-beta.2_linux-${ARCH}.run && \
     CANN_NNAL_URL=https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.3.T3/Ascend-cann-nnal_9.3.0-beta.2_linux-${ARCH}.run && \
-    curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 --speed-limit 5M --speed-time 60 --header "Referer: https://www.hiascend.com/" -o ~/Ascend-cann-toolkit.run "${CANN_TOOLKIT_URL}" && \
-    curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 --speed-limit 5M --speed-time 60 --header "Referer: https://www.hiascend.com/" -o ~/Ascend-cann-ops.run "${CANN_OPS_URL}" && \
-    curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 --speed-limit 5M --speed-time 60 --header "Referer: https://www.hiascend.com/" -o ~/Ascend-cann-nnal.run "${CANN_NNAL_URL}"
+    curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --header "Referer: https://www.hiascend.com/" -o ~/Ascend-cann-toolkit.run "${CANN_TOOLKIT_URL}" && \
+    curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --header "Referer: https://www.hiascend.com/" -o ~/Ascend-cann-ops.run "${CANN_OPS_URL}" && \
+    curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --header "Referer: https://www.hiascend.com/" -o ~/Ascend-cann-nnal.run "${CANN_NNAL_URL}"
 
 # Note: Install CANN Toolkit Development Kit Package
 RUN chmod +x ~/Ascend-cann-toolkit.run && \
