@@ -13,19 +13,22 @@
 当前 1 小时构建时间**不是单一原因**，而是三类问题叠加：
 
 1. **零缓存**：所有 `docker buildx build` 都没有 `--cache-from/--cache-to`，每次从零构建。
-2. **重复劳动**：每个 tag、每个架构都重新 `apt install` + **源码编译 Python**；5 芯片 × 3 Python × 2 架构共 30+ 个组合，重复编译同一份 Python。
-3. **公网下载**：CANN 三个 `.run` 包（数 GB）从 `ascend-repo.obs` 直连，devel 基础镜像默认从 `quay.io` 拉取。
+2. **重复劳动**：每个 tag、每个架构都重新 `apt install` + **源码编译 Python**；`build_cann_arg.json` 当前 30 个 tag，×2 架构即 60 个构建组合，会重复编译同一份 Python。
+3. **公网下载**：CANN 三个 `.run` 包（数 GB）从 `ascend-repo.obs` / `ascend-cann-open.obs` 直连，devel 基础镜像默认从 `quay.io` 拉取。
+4. **异常 runner 节点带宽**：日志实测两个 arm64 节点下载 4.28 GB 的 CANN 包只有约 0.7~1 MB/s，单 job 被拖到 100+ 分钟；这是本次“卡住”的直接原因，也是“1 小时”口径偏差的主要来源。
+5. **静默性**：`wget --quiet` 无进度、无超时、无重试日志，BuildKit 只在文件下载完成后输出一行，导致慢节点表现为“卡死”；同时无 `timeout-minutes`，坏节点可拖住整批。
 
 静默失败的核心是**缺少校验与门禁**：下载不校验哈希、安装不校验结果、构建后无冒烟测试、工作流存在“空矩阵也成功”和路径写错等缺陷。
 
-优先做 4 件事即可拿到大部分收益：
+优先做以下事项即可拿到大部分收益（已按日志校准）：
 
 | 优先级 | 动作 | 预计收益 |
 |---|---|---|
-| P0 | 增加 BuildKit 注册表缓存（`--cache-from/--cache-to`） | 二次构建 1h → 10~20min（估算） |
-| P0 | 预构建并复用 Python 基础镜像（按 OS/架构/Python 版本） | 每次构建省去 15~30min 源码编译 |
+| P0 | 异常 runner 节点治理 + 下载限速/超时快速失败 | 避免单 job 100+ 分钟拖住整批；坏节点 5 分钟内暴露 |
+| P0 | 增加 BuildKit 注册表缓存（`--cache-from/--cache-to`） | 冷节点/新 tag 复用层，减少 Python/apt 重复工作（估算 15~30min → 数分钟） |
+| P0 | 预构建并复用 Python 基础镜像（按 OS/架构/Python 版本） | 冷缓存时省去源码编译；新 tag/新节点收益最大 |
 | P0 | 下载校验 + 安装后校验 + 镜像冒烟测试 | 消除大部分静默失败 |
-| P1 | CANN 包内网镜像源 + devel 基础镜像改 SWR | 下载失败率与耗时显著下降 |
+| P1 | CANN 包内网镜像源（同区域 SWR/OBS）+ devel 基础镜像改 SWR | 下载失败率与耗时显著下降（实测正常 25~60s，异常 87~97min） |
 | P1 | 只构建变更的 tag（路径过滤） | 全量流水线总时长下降 50%+ |
 
 ---
@@ -59,7 +62,25 @@
 - **devel 拉取公网**：`ubuntu.devel.Dockerfile.j2` 默认 `CANN_BASE_IMAGE=quay.io/ascend/cann:...`；仅当 workflow 显式传参时才切到 SWR。本地构建或参数遗漏时走公网，慢且易失败。
 - **推送串行**：构建完成后 `skopeo copy --all` 依次同步到 SWR→Quay/DockerHub→AscendHub，且部分 job 无 `timeout-minutes`，挂起会拖长整条流水线。
 
-### 2.3 未利用的现成能力
+### 2.3 实测耗时基线（CANN-Daily run `49978548046`）
+
+该 run 共 26 个 job，整体 `success`，04:48:11 → 06:43:19，总耗时 115 分钟。正常 job 与异常 job 对比如下：
+
+| Job（arm64） | Runner | Job 总时长 | CANN 三包下载 | 下载速率 |
+|---|---|---|---|---|
+| a3-openeuler24.03-py3.12 | `...-runner-4h7h2` | **111.5min** | 约 **97min** | 0.65~0.87 MB/s |
+| 910b-ubuntu22.04-py3.12 | `...-runner-lmkfd` | **101.2min** | 约 **87min** | 0.73~0.99 MB/s |
+| a3-ubuntu22.04-py3.12 | `...-runner-gmc2h` | 16.2min | 46.1s | 正常 |
+| 950-ubuntu22.04-py3.12 | `...-runner-lqhsm` | 18.1min | 38.1s | 正常 |
+| a3-openeuler24.03-py3.12 (amd64) | `...-runner-sfs8l` | 17.2min | 60.7s | 正常 |
+
+正常 job 的阶段耗时（以 950-ubuntu arm64 为例）：apt 15.5s、CANN 下载 38.1s、pip 5.5s、toolkit 安装 135.5s、ops 安装 230.8s、nnal 安装 25.1s、环境变量/复制 74s、**export layers 419s**、push 73s，合计约 18 分钟。异常 job 中下载占 build step 的约 88%，安装与导出时间与正常 job 基本相同。
+
+说明：
+- 自托管 runner 本地已有 BuildKit 层缓存，日志中 `python-installer` 的 apt/源码编译步骤多为 `CACHED`；因此本次慢的根因不是 Python 编译，而是网络。冷 runner/新 Python 补丁版本仍会重新编译，P0-2 的预构建基础镜像仍有价值。
+- `export layers` 单 job 约 6~7 分钟，是多 GB 镜像不可忽略的固定成本，后续可通过减少层数/选择合适的压缩与推送方式优化，但需先验证 SWR 支持情况。
+
+### 2.4 未利用的现成能力
 
 - 仓库已有 `build_cann_arg.json`（tag 清单）与 `tools/template.py`（模板生成），但**没有生成“Python 基础镜像”**，也没有按变更范围裁剪矩阵。
 - 使用 `swr.cn-southwest-2` 内网基础镜像的能力已存在（`BASE_IMAGE` 参数），但缺少统一的内部依赖镜像仓库策略。
@@ -266,26 +287,32 @@ docker run --rm swr.../cann:${tag} bash -lc '
 
 ## 五、预期收益（估算，需实测）
 
-| 场景 | 现状 | 优化后 |
+| 场景 | 实测/现状 | 优化后 |
 |---|---|---|
-| 首次构建（无缓存） | ~60min | ~40~50min（去掉 Python 编译、并行下载） |
-| 同 tag 二次构建 | ~60min | ~10~20min（缓存命中、跳过安装） |
-| 新 tag 构建 | ~60min | ~20~30min（复用 Python 基础镜像与公共缓存） |
-| 全量矩阵 CI 总时长 | 30+ 组合全量 | 仅变更 tag，下降 50%+ |
+| 正常单 job（当前缓存命中） | **15~21min** | ~10~15min（缓存 + 并行下载 + 减少 export 成本） |
+| 异常节点单 job | **100~111min** | fail-fast，换节点后回到 15~21min |
+| 首次构建（冷缓存） | 估算 ~40~60min | ~25~40min（去掉 Python 编译、并行下载） |
+| 同 tag 二次构建 | 取决于 runner 本地缓存 | ~10~20min（注册表缓存 + 跳过安装） |
+| 全量矩阵 CI 总时长 | `build_cann.yml` 30 个 tag × 2 架构；本次日构建 8 个 tag 共 115min | 仅变更 tag + 节点治理，显著下降 |
 | 静默失败 | 依赖人工发现 | 安装断言 + 冒烟测试拦截在推送前 |
 
 ---
 
 ## 六、落地顺序建议
 
-1. **第 1 步（低风险、立竿见影）**
-   - 修正 `build_arg.json` 路径、矩阵非空断言、digest 校验、`timeout-minutes`；
+1. **第 0 步（针对本次卡住，最先做）**
+   - 下载改为带超时/重试/最低速率阈值，慢节点快速失败；
+   - build job 增加 `timeout-minutes`；
+   - 隔离 `...-runner-4h7h2`、`...-runner-lmkfd`，排查节点出口带宽/QoS；
+   - 将 CANN 包放到与 runner 同区域的 SWR/OBS。
+2. **第 1 步（低风险、立竿见影）**
+   - 修正 `build_arg.json` 路径、矩阵非空断言、digest 校验；
    - 加 `--cache-from/--cache-to`；
    - 加下载 sha256 与安装后断言。
-2. **第 2 步（收益最大）**
+3. **第 2 步（收益最大）**
    - 新增 Python 基础镜像流水线，Dockerfile 切 `FROM`；
    - 加镜像冒烟测试门禁。
-3. **第 3 步（工程化）**
+4. **第 3 步（工程化）**
    - CANN 包内网镜像与 devel 基础镜像内网化；
    - 变更目录驱动的增量矩阵；
    - `buildx bake` 与日志归档完善。
@@ -296,18 +323,79 @@ docker run --rm swr.../cann:${tag} bash -lc '
 
 - 用 `docker buildx build --progress=plain` 采集每个 `RUN` 的时间戳，形成耗时基线；
 - 对同一 tag 连续构建两次，对比第二次缓存命中率与耗时；
-- 故意注入故障（改错校验和、断网、删 `set_env.sh`）验证门禁能否失败；
-- 统计 2 周内构建成功率与失败类型，确认静默失败是否归零。
+- **按 job 统计 `BuildKit #N DONE <elapsed>` 和下载 `elapsed`，并按 runner 名字分组**：正常 15~21min、CANN 下载 25~60s；若某 runner 下载超过 5min，直接判定节点异常；
+- 用 `curl -I` 获取包大小，按 `size / 下载区间` 计算 MB/s，建立每个 runner 的带宽基线；
+- 故意注入故障（改错校验和、限速到 1MB/s、断网、删 `set_env.sh`）验证门禁能否快速失败；
+- 统计 2 周内构建成功率、异常节点分布与失败类型，确认静默失败是否归零。
 
 ---
 
-## 八、附：优先修改的文件清单
+## 八、日志实测校准（2026-12-17）
+
+### 8.1 日志来源与范围
+
+- run：`https://github.com/Ascend/cann-container-image/actions/runs/49978548046`
+- 分支：`CANN-Daily`，commit `8240308`
+- 工作流：`batch_build_and_push_cann_test.yml` → `build_and_push_cann_test.yml`
+- 日志：`logs_135085891152`（26 个 job 的完整日志）
+- 说明：该工作流使用 `cann_test_version/Dockerfile.*.cann.test`，与 main 的 `cann/<tag>/Dockerfile` 结构同源，但下载地址、包版本和 workflow 参数不同；结论对两套模板均适用，行号/变量名需分别对应。
+
+### 8.2 实测根因链
+
+1. 两个 arm64 job 的 `Build and push by digest` 分别耗时 110.3 分钟、100.2 分钟。
+2. 进入 BuildKit 后，前面 apt/pip/Python 层多数 `CACHED`，真正耗时的是 CANN 包下载步骤（不同日志中编号为 `#11` 或 `#12`）。
+3. 三个包的大小与下载累计 `elapsed`：
+
+| 包 | 大小 | runner-4h7h2 | runner-lmkfd | 正常 runner |
+|---|---|---|---|---|
+| toolkit | 1.34 GB | 2057.9s | 1827.8s | 9~31s |
+| ops | 2.51 GB | 5340.1s | 4794.4s | 22~56s |
+| nnal | 0.44 GB | 5847.4s | 5238.1s | 3~5s |
+| **合计** | **4.28 GB** | **约 97min** | **约 87min** | **25~60s** |
+
+4. 按包大小/耗时计算，两个异常节点速率约 **0.65~0.99 MB/s**；正常节点约 **50~150 MB/s**，相差约 100 倍。
+5. 两个异常节点为 `linux-aarch64-cpu-4-cn12-001-97qk2-runner-4h7h2` 和 `...-runner-lmkfd`；同一前缀下其他 arm64 runner 同时段下载正常，说明不是 OBS 全局故障，而是**个别 runner 节点到 OBS 的出口带宽/路由/QoS 异常**。
+6. 安装阶段（toolkit/ops/nnal）在异常节点上仍为 129s/158s/20s，与正常节点的 135s/231s/25s 同一量级，进一步排除 Dockerfile 逻辑和磁盘问题。
+
+### 8.3 为什么表现为“一直卡着不动”
+
+- 下载命令为 `wget --quiet`，没有 `--timeout`、`--tries`、`--progress`；只有每个文件下载完成后才输出一行 `downloaded ...`。
+- 异常节点上三次下载之间的日志空白约 34 分钟、55 分钟、8 分钟；BuildKit 界面没有任何进度，看起来像卡死。
+- 每个 tag 的 `manifest` job 需要等待 amd64 + arm64 两个 digest；两个 arm64 job 不结束，对应 manifest 和最后的 `Trigger image sync` 就完全不动。整批 run 因此从正常的 20 分钟左右被拖到 115 分钟。
+- workflow 没有 `timeout-minutes`，坏节点最坏可挂到 GitHub 默认 360 分钟，期间还会占住 `batch-cann-test` 并发组。
+
+### 8.4 对原报告结论的修正
+
+1. **“单镜像构建约 1 小时”不是所有 job 的常态**：本次实测正常 job 15~21 分钟；异常节点 100~111 分钟；整批 115 分钟。后续基线应分别记录“正常单 job / 冷缓存 / 异常节点 / 整批”四种口径。
+2. **Python 源码编译不是本次慢的主因**：runner 本地 BuildKit 缓存已命中 `python-installer` 层；但冷 runner、新 Python 补丁版本、未命中缓存的 tag 仍会触发编译，P0-2 仍值得做。
+3. **网络是本次第一优先级**：P0 增加“节点带宽治理 + 下载 fail-fast”，其收益比单纯的 registry cache 更直接；两者不冲突。
+4. **export/push 是固定成本**：正常 job 中 export layers 约 6~7 分钟、push 约 1~2 分钟，后续优化多 GB 镜像时需要单独度量。
+
+### 8.5 针对本次问题的补充建议
+
+1. **下载快速失败**：把 `fetch_pkg` 的 `wget --quiet` 改为带阈值的下载，例如：
+   ```bash
+   curl -fL --retry 3 --connect-timeout 30 \
+        --speed-limit 5M --speed-time 60 \
+        -o "$2" "$url"
+   ```
+   或 `wget --timeout=60 --tries=3 --waitretry=10 --progress=dot:giga`。带宽低于阈值持续 60s 即失败，让 job 换 runner 重跑，而不是等 100 分钟。
+2. **增加 `timeout-minutes`**：build job 建议 45 分钟（正常 15~21 分钟，留 2 倍余量）；manifest/sync 30 分钟。
+3. **增加下载前带宽探测**：先拉 toolkit 的前 10~20MB，低于 5MB/s 直接 `exit 1`，避免进入 4.3GB 全量下载。
+4. **同区域镜像源**：把 CANN 包同步到 cn-north-12 的 SWR/OBS，避免 cn-north-12 runner 跨区域访问 cn-north-4 OBS；或把 4.3GB 包预置成基础镜像/缓存层。
+5. **节点隔离与监控**：对 `4h7h2`、`lmkfd` 两个节点查出口带宽、QoS、同节点任务；复现后先隔离，避免继续拖住 batch。
+6. **保留进度日志**：失败时上传 BuildKit/安装日志 artifact；至少让下载步骤输出进度和重试信息，便于下次 5 分钟内定位。
+
+## 九、附：优先修改的文件清单
 
 | 文件 | 修改点 |
 |---|---|
 | `.github/workflows/build_cann.yml` | 路径修正、矩阵非空断言、缓存参数、超时 |
 | `.github/workflows/build_and_push_cann.yml` | 缓存参数、digest 校验、冒烟测试、超时、日志归档 |
 | `.github/workflows/build_and_push_manylinux.yml` | 同上（manylinux 同步受益） |
+| `.github/workflows/build_and_push_cann_test.yml`（CANN-Daily） | 下载超时/最低速率、`timeout-minutes`、digest/双架构校验、日志归档 |
+| `cann_test_version/Dockerfile.ubuntu.cann.test` / `Dockerfile.openeuler.cann.test`（CANN-Daily） | `fetch_pkg` 增加超时/重试/速率阈值；下载前带宽探测；安装后断言 |
+| runner 配置（仓库外） | 排查/隔离 `...-4h7h2`、`...-lmkfd`，监控出口带宽与 QoS |
 | `tools/template.py` | 移除 distutils、固定 Python 补丁版本 |
 | `tools/template/ubuntu.Dockerfile.j2` | 使用 Python 基础镜像、下载校验、安装断言、pip 锁版本 |
 | `tools/template/openeuler.Dockerfile.j2` | 同上 |
