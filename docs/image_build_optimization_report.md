@@ -432,7 +432,7 @@ docker run --rm swr.../cann:${tag} bash -lc '
 | 加预热步骤后重跑 | 20 分钟，16/16 成功，全部 `base image metadata OK` |
 | 缓存命中 | 公共层 6 层命中（python/apt/pip），版本相关层重建 |
 
-### 10.3 去取巧后的复测（run 137131441108，2026-12-21）
+### 10.3 去取巧后的复测（run 50752897234，2026-12-21）
 
 在移除 `disablerepo=update`、把预热改为硬失败后的同版本（9.1.0-20260731131545）全矩阵复测：
 
@@ -448,11 +448,13 @@ docker run --rm swr.../cann:${tag} bash -lc '
 
 **实测确认**：openEuler 24.03 基础镜像的源实际解析为 **`openEuler-24.03-LTS-SP4`**（`repo.openeuler.openatom.cn` → 302 → `dl-cdn.openeuler.openatom.cn`）。之前 `repomd.xml` checksum mismatch 是 squid 代理缓存过期所致，`metadata_expire=0` 强制刷新后不再复现。
 
-注：本次走的是正常网络路径，未做限速/断网故障注入，因此 `--speed-limit` 快速失败与 `timeout-minutes` 的故障路径仍未实测；openeuler 为“改代码后冷重建”，同版本再跑一次才能确认其缓存命中率。
+**同代码重跑（Re-run all jobs，同一提交 `1e467f3a`）**：08:47:59 → 08:52:03，整批 **4 分钟**，16/16 成功，**全部 16 个 job 均 16/16 层 `CACHED`**；openeuler 47s~1m43s、ubuntu 45s~1m32s。说明 openeuler 路径在代码未变时同样能全命中 registry cache。
+
+注：以上均为正常网络路径，未做限速/断网故障注入，因此 `--speed-limit` 快速失败与 `timeout-minutes` 的故障路径仍未实测。
 
 ### 10.4 结论口径
 
 - **日构建（新版本）**：单 job 15~20 分钟，整批 20~31 分钟，稳定在 30 分钟目标内；
-- **同版本重跑（ubuntu 路径）**：单 job 40 秒左右；openeuler 若代码未变也应命中，待复测；
+- **同代码重跑（ubuntu + openeuler）**：整批约 4 分钟，单 job 45s~1m43s，16/16 层 `CACHED`；
 - 共享 cache ref 按 `arch-soc-os` 维度，跨版本会被新版本覆盖，因此旧版本无法再全命中，这是预期行为；
 - 优化前整批基线为 115 分钟（含两个异常 arm64 节点）。
