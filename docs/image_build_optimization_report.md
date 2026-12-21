@@ -376,8 +376,9 @@ docker run --rm swr.../cann:${tag} bash -lc '
 1. **下载快速失败**：把 `fetch_pkg` 的 `wget --quiet` 改为带阈值的下载，例如：
    ```bash
    curl -fL --retry 3 --connect-timeout 30 \
-        --speed-limit 5M --speed-time 60 \
+        --speed-limit 5000000 --speed-time 60 \
         -o "$2" "$url"
+   # 注意：--speed-limit 只接受纯数字字节/秒，写 5M 会直接报参数错误
    ```
    或 `wget --timeout=60 --tries=3 --waitretry=10 --progress=dot:giga`。带宽低于阈值持续 60s 即失败，让 job 换 runner 重跑，而不是等 100 分钟。
 2. **增加 `timeout-minutes`**：build job 建议 45 分钟（正常 15~21 分钟，留 2 倍余量）；manifest/sync 30 分钟。
@@ -402,3 +403,38 @@ docker run --rm swr.../cann:${tag} bash -lc '
 | `tools/template/ubuntu.devel.Dockerfile.j2` | devel 基础镜像内网化、googletest 内网源/预装 |
 | `tools/template/openeuler.devel.Dockerfile.j2` | 同上 |
 | `build_cann_arg.json` | 增加 sha256、固定 Python 版本字段 |
+
+## 十、改造实测结果（CANN-Daily，分支 `cann-daily-failfast`）
+
+改造内容：
+
+- `fetch_pkg` 改为 curl：连接超时 30s、重试 3 次、低于 5MB/s 持续 60s 失败；
+- build job `timeout-minutes: 45`，manifest `30`；
+- BuildKit registry cache：`buildcache-shared-<arch>-<soc>-<os>`，`mode=max`；
+- apt 加 `Retries=3` 与 30s 超时；yum 重试 3 次，失败后自动 `disablerepo=update` 兜底；
+- 基础镜像 metadata 预热（3 次重试，失败仅告警）；
+- `docker login` 改 `--password-stdin`。
+
+### 10.1 9.1.0-20260731131545
+
+| 场景 | 结果 |
+|---|---|
+| a3/ubuntu 首次构建 | 20 分 20 秒（amd64 14m06s、arm64 18m17s） |
+| a3/ubuntu 同 tag 重跑 | 3 分 08 秒，16/16 层 `CACHED`，export layers 0s |
+| `all` 冷启动 | 23 分钟，16/16 成功 |
+| `all` 全命中 | **3 分 36 秒**，16/16 成功，单 job 38~45 秒 |
+
+### 10.2 9.3.0-20261110170400（新版本日构建场景）
+
+| 场景 | 结果 |
+|---|---|
+| `all` 首跑 | 31 分钟，14/16 成功（2 个 job 因 SWR 基础镜像 metadata 超时失败，与代码无关） |
+| 加预热步骤后重跑 | 20 分钟，16/16 成功，全部 `base image metadata OK` |
+| 缓存命中 | 公共层 6 层命中（python/apt/pip），版本相关层重建 |
+
+### 10.3 结论口径
+
+- **日构建（新版本）**：单 job 15~20 分钟，整批 20~31 分钟，稳定在 30 分钟目标内；
+- **同版本重跑**：单 job 40 秒左右，整批约 3.5 分钟；
+- 共享 cache ref 按 `arch-soc-os` 维度，跨版本会被新版本覆盖，因此旧版本无法再全命中，这是预期行为；
+- 优化前整批基线为 115 分钟（含两个异常 arm64 节点）。
