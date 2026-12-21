@@ -411,8 +411,8 @@ docker run --rm swr.../cann:${tag} bash -lc '
 - `fetch_pkg` 改为 curl：连接超时 30s、重试 3 次、低于 5MB/s 持续 60s 失败；
 - build job `timeout-minutes: 45`，manifest `30`；
 - BuildKit registry cache：`buildcache-shared-<arch>-<soc>-<os>`，`mode=max`；
-- apt 加 `Retries=3` 与 30s 超时；yum 重试 3 次，失败后自动 `disablerepo=update` 兜底；
-- 基础镜像 metadata 预热（3 次重试，失败仅告警）；
+- apt 加 `Retries=3` 与 30s 超时；yum 先 `clean all` + `makecache --setopt=metadata_expire=0` 强制刷新，再带 `timeout=60`/`retries=3` 更新，3 次仍失败则 `exit 1` 明确报错（已移除早期的 `disablerepo=update` 绕过）；
+- 基础镜像 metadata 预热（3 次重试，失败则前置 `exit 1`，不再静默继续）；
 - `docker login` 改 `--password-stdin`。
 
 ### 10.1 9.1.0-20260731131545
@@ -432,9 +432,27 @@ docker run --rm swr.../cann:${tag} bash -lc '
 | 加预热步骤后重跑 | 20 分钟，16/16 成功，全部 `base image metadata OK` |
 | 缓存命中 | 公共层 6 层命中（python/apt/pip），版本相关层重建 |
 
-### 10.3 结论口径
+### 10.3 去取巧后的复测（run 137131441108，2026-12-21）
+
+在移除 `disablerepo=update`、把预热改为硬失败后的同版本（9.1.0-20260731131545）全矩阵复测：
+
+| 项 | 结果 |
+|---|---|
+| 整批墙钟 | 07:38:15 → 08:01:29，**23 分钟** |
+| 构建 job | 16/16 成功，无 `exit code ≠0`、无 `failed to build` |
+| ubuntu 8 个 job | **41s ~ 1m26s**，16/16 层 `CACHED`（registry cache 全命中） |
+| openeuler 8 个 job | amd64 15m51s~17m12s、arm64 18m09s~20m55s；因上一提交改了 yum 段导致层失效，属全量重建 |
+| 预热 | 首次即 `base image metadata OK`，未触发重试 |
+| yum | `makecache` 约 17s 输出 `Metadata cache created.`，**无 checksum 报错、无重试、未触发硬失败** |
+| CANN 三包下载（a3/arm64） | toolkit 11.35s、ops 46.24s、nnal ~8.5s，合计约 55s |
+
+**实测确认**：openEuler 24.03 基础镜像的源实际解析为 **`openEuler-24.03-LTS-SP4`**（`repo.openeuler.openatom.cn` → 302 → `dl-cdn.openeuler.openatom.cn`）。之前 `repomd.xml` checksum mismatch 是 squid 代理缓存过期所致，`metadata_expire=0` 强制刷新后不再复现。
+
+注：本次走的是正常网络路径，未做限速/断网故障注入，因此 `--speed-limit` 快速失败与 `timeout-minutes` 的故障路径仍未实测；openeuler 为“改代码后冷重建”，同版本再跑一次才能确认其缓存命中率。
+
+### 10.4 结论口径
 
 - **日构建（新版本）**：单 job 15~20 分钟，整批 20~31 分钟，稳定在 30 分钟目标内；
-- **同版本重跑**：单 job 40 秒左右，整批约 3.5 分钟；
+- **同版本重跑（ubuntu 路径）**：单 job 40 秒左右；openeuler 若代码未变也应命中，待复测；
 - 共享 cache ref 按 `arch-soc-os` 维度，跨版本会被新版本覆盖，因此旧版本无法再全命中，这是预期行为；
 - 优化前整批基线为 115 分钟（含两个异常 arm64 节点）。
